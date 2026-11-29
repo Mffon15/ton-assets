@@ -23,11 +23,12 @@ def norm(a):
     except (TypeError, ValueError):
         return None
 
-BL = {norm(x) for x in BLACKLIST_B64}
+BL = {n for n in (norm(x) for x in BLACKLIST_B64) if n is not None}
 
 for f in ["accounts.json", "jettons.json", "collections.json"]:
     try:
-        data = json.load(open(f, encoding="utf-8"))
+        with open(f, encoding="utf-8") as source:
+            data = json.load(source)
     except Exception as e:
         errs.append(f"{f}: لا يمكن قراءته — {e}")
         continue
@@ -42,7 +43,7 @@ for f in ["accounts.json", "jettons.json", "collections.json"]:
         n = norm(a)
         if not HEX.fullmatch(a) or n is None:
             errs.append(f"{f}[{i}]: عنوان غير صالح '{a}'")
-        if n in BL:
+        if n is not None and n in BL:
             errs.append(f"{f}[{i}]: عنوان محظور (قائمة سوداء): {a}")
         if f == "jettons.json":
             miss = {"name", "symbol", "address"} - set(x.keys())
@@ -90,12 +91,28 @@ def yaml_addrs(pattern, label):
                 out.add(n)
     return out
 
-for pattern, jsonfile in [("jettons/*.yaml", "jettons.json"),
-                          ("collections/*.yaml", "collections.json")]:
-    src = yaml_addrs(pattern, pattern.split("/")[0])
+def json_addrs(jsonfile):
+    """عناوين JSON المُولّد — يتجاهل الإدخالات التالفة بدل الانهيار (أُبلغ عنها أعلاه)."""
     try:
-        gen = {str(x["address"]).lower() for x in json.load(open(jsonfile, encoding="utf-8"))}
+        with open(jsonfile, encoding="utf-8") as source:
+            data = json.load(source)
     except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
+    out = set()
+    for x in data:
+        if not isinstance(x, dict) or not x.get("address"):
+            continue
+        out.add(str(x["address"]).lower())
+    return out
+
+for pattern, jsonfile in [("jettons/*.yaml", "jettons.json"),
+                          ("collections/*.yaml", "collections.json"),
+                          ("accounts/*.yaml", "accounts.json")]:
+    src = yaml_addrs(pattern, pattern.split("/")[0])
+    gen = json_addrs(jsonfile)
+    if gen is None:
         continue
     missing = src - gen
     extra = gen - src
