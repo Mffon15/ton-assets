@@ -127,6 +127,7 @@ def get_asset_from_json_file(
     skip_addr_set: set[str],
     session=None,
     type_cache: Optional[dict[str, list[str]]] = None,
+    stats: Optional[dict[str, int]] = None,
 ) -> dict[str, list[AssetData]]:
     """Read and classify all addresses in one ton-labels JSON file."""
     file = Path(file)
@@ -171,6 +172,9 @@ def get_asset_from_json_file(
             types = get_types_from_tonapi(address, session=session)
             if type_cache is not None:
                 type_cache[address] = types
+        if not types and stats is not None:
+            # غير قابل للتمييز: حساب بلا واجهات أو فشل TonAPI — يُصنَّف whitelist وقد يحتاج مراجعة يدوية.
+            stats["unclassified"] = stats.get("unclassified", 0) + 1
 
         asset = AssetData(
             address,
@@ -191,6 +195,7 @@ def get_assets_from_dir(
     skip_addr_set: set[str],
     session=None,
     type_cache: Optional[dict[str, list[str]]] = None,
+    stats: Optional[dict[str, int]] = None,
 ) -> dict[str, list[AssetData]]:
     """Collect assets from the JSON files directly inside a label category."""
     curr_dir = Path(curr_dir)
@@ -211,6 +216,7 @@ def get_assets_from_dir(
             skip_addr_set,
             session=session,
             type_cache=type_cache,
+            stats=stats,
         )
         assets["blacklist"].extend(file_assets["blacklist"])
         assets["whitelist"].extend(file_assets["whitelist"])
@@ -225,6 +231,7 @@ def get_assets_from_dirs(
     """Collect category files deterministically and avoid duplicate rows."""
     assets_dir = Path(assets_dir)
     all_assets = {"blacklist": [], "whitelist": []}
+    stats: dict[str, int] = {}
     if not assets_dir.is_dir():
         logging.error("%s: مجلد assets غير موجود في المستودع المسحوب — لا شيء للمراجعة", assets_dir)
         return all_assets
@@ -241,6 +248,7 @@ def get_assets_from_dirs(
             skip_addr_set,
             session=session,
             type_cache=type_cache,
+            stats=stats,
         )
         all_assets["blacklist"].extend(direct_assets["blacklist"])
         all_assets["whitelist"].extend(direct_assets["whitelist"])
@@ -252,6 +260,7 @@ def get_assets_from_dirs(
             skip_addr_set,
             session=session,
             type_cache=type_cache,
+            stats=stats,
         )
         all_assets["blacklist"].extend(assets_from_dir["blacklist"])
         all_assets["whitelist"].extend(assets_from_dir["whitelist"])
@@ -266,6 +275,12 @@ def get_assets_from_dirs(
         blacklist_by_address.setdefault(asset.address, asset)
     for address in blacklist_by_address:
         whitelist_by_address.pop(address, None)
+    unclassified = stats.get("unclassified", 0)
+    if unclassified:
+        logging.warning(
+            "%d عنواناً لم تُرجع TonAPI واجهات لها — صُنفت whitelist وقد تحتاج مراجعة يدوية (فشل API أو حساب بلا واجهات)",
+            unclassified,
+        )
     return {
         "blacklist": list(blacklist_by_address.values()),
         "whitelist": list(whitelist_by_address.values()),

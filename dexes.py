@@ -73,6 +73,8 @@ def __get_stonfi_assets() -> List[Asset]:
     return assets
 
 
+# كود upstream ميت: لا يستدعيه generator.py ولا أي مسار آخر (Megaton واجهات API قديمة).
+# مُبقى عمداً لتقليل الاحتكاك مع upstream — لا تربطه بدون قرار صريح بإعادة تفعيل المصدر.
 def __get_megaton_assets() -> List[Asset]:
     if _offline():
         return list()

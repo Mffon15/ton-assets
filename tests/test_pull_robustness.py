@@ -76,6 +76,27 @@ class ParserPullTests(unittest.TestCase):
                 result = parser.get_assets_from_dirs(assets_dir, set(), session=object())
         self.assertEqual([a.address for a in result["whitelist"]], [friendly])
 
+    def test_unclassified_addresses_trigger_manual_review_warning(self):
+        # فشل TonAPI (أو حساب بلا واجهات) يُصنَّف whitelist وكان صامتاً — الآن يُحذَّر بوضوح.
+        raw = "0:" + "66" * 32
+        friendly = normalize_address(raw, to_raw=False)
+        with tempfile.TemporaryDirectory() as td:
+            assets_dir = Path(td) / "assets"
+            cat = assets_dir / "cat"
+            cat.mkdir(parents=True)
+            (cat / "x.json").write_text(
+                json.dumps({
+                    "metadata": {"label": "x", "category": "c", "website": "", "description": ""},
+                    "addresses": [{"address": raw}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="WARNING") as logs:
+                with patch("parser.get_types_from_tonapi", return_value=[]):
+                    result = parser.get_assets_from_dirs(assets_dir, set(), session=object())
+        self.assertEqual([a.address for a in result["whitelist"]], [friendly])
+        self.assertTrue(any("مراجعة يدوية" in line for line in logs.output))
+
     def test_clone_failure_raises_clear_runtime_error(self):
         with tempfile.TemporaryDirectory() as td:
             with patch("parser.TON_LABELS_REPO", "https://github.com/nonexistent/repo-xyz.git"):

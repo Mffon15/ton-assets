@@ -21,7 +21,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'   # pydantic==1.9.2 في requirements لا يدعم 3.12+
+          python-version: '3.11'   # نسخة CI المثبتة (pydantic>=2.12 في requirements)
           cache: pip
       - name: Check that source dirs contain only *.yaml files
         run: |
