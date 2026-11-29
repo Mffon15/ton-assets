@@ -7,6 +7,7 @@ import re
 
 _FRIENDLY_TAGS = {0x11, 0x51}
 _RAW_ADDRESS_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_WORKCHAIN_RE = re.compile(r"^-?\d+$")
 
 
 def normalize_address(a, to_raw):
@@ -28,10 +29,11 @@ def normalize_address(a, to_raw):
         parts = address.split(":")
         if len(parts) != 2:
             raise ValueError("invalid address %s" % a)
-        try:
-            workchain = int(parts[0], 10)
-        except ValueError as exc:
-            raise ValueError("invalid workchain in address %s" % a) from exc
+        # int() alone would accept "1_0", "+0" and surrounding whitespace;
+        # pulled addresses must use the strict decimal form.
+        if not _WORKCHAIN_RE.fullmatch(parts[0]):
+            raise ValueError("invalid workchain in address %s" % a)
+        workchain = int(parts[0], 10)
         if not -(2**31) <= workchain < 2**31 or not _RAW_ADDRESS_RE.fullmatch(parts[1]):
             raise ValueError("invalid raw address %s" % a)
         addr = bytes.fromhex(parts[1])

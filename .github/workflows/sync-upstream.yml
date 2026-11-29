@@ -8,6 +8,7 @@ on:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       pull-requests: write
@@ -37,24 +38,32 @@ jobs:
           git checkout -B "$BR" origin/main
           if ! git merge --no-edit upstream/main; then
             echo "conflict=true" >> "$GITHUB_OUTPUT"
-            git merge --abort
+            git merge --abort || true
             echo "::warning::تعارض عند دمج upstream — يحتاج تدخلاً يدوياً."
             exit 0
           fi
           echo "conflict=false" >> "$GITHUB_OUTPUT"
+          AHEAD=$(git rev-list --count origin/main..HEAD)
+          echo "ahead=$AHEAD" >> "$GITHUB_OUTPUT"
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "لا كومِتات جديدة من upstream — لا حاجة لمزامنة."
+          fi
       - name: Regenerate and validate
-        if: steps.merge.outputs.conflict == 'false'
+        if: steps.merge.outputs.conflict == 'false' && steps.merge.outputs.ahead != '0'
+        env:
+          # upstream يحمل ملفات JSON مولّدة بالفعل — إعادة التوليد offline حتمية.
+          TON_ASSETS_OFFLINE: '1'
         run: |
           python3 generator.py
           python3 validate_assets.py
       - name: Push branch
-        if: steps.merge.outputs.conflict == 'false'
+        if: steps.merge.outputs.conflict == 'false' && steps.merge.outputs.ahead != '0'
         run: |
           BR="${{ steps.merge.outputs.branch }}"
           if [[ -n $(git status --porcelain) ]]; then git add -A; git commit -m 'chore: regenerate after upstream sync'; fi
           git push --force-with-lease origin "$BR"
       - name: Open or update PR
-        if: steps.merge.outputs.conflict == 'false'
+        if: steps.merge.outputs.conflict == 'false' && steps.merge.outputs.ahead != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

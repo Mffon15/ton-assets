@@ -2,7 +2,9 @@
 
 import json
 import logging
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -29,6 +31,7 @@ TON_VIEWER_URL = "https://tonviewer.com/"
 TON_API_ACCOUNT_URL = "https://tonapi.io/v2/accounts/"
 BLACKLIST_NFT_TYPES = {"nft_collection", "nft_item", "nft_item_simple"}
 BLACKLIST_JETTONS_TYPES = {"jetton_master", "jetton_wallet", "jetton_wallet_governed"}
+CLONE_TIMEOUT = 120  # ثوانٍ — يمنع تعليق السحب إلى الأبد
 
 
 def _build_http_session():
@@ -53,11 +56,27 @@ def clone_ton_labels_repo(destination: Path):
     """Clone ton-labels into a temporary directory and fail clearly on errors."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "clone", "--depth", "1", TON_LABELS_REPO, str(destination)],
-        check=True,
-        cwd=str(destination.parent),
-    )
+    if destination.exists():
+        # إعادة التشغيل على مجلد موجود: نظّفه أولاً حتى لا يفشل git clone.
+        logging.warning("%s موجود مسبقاً — إزالته قبل السحب", destination)
+        shutil.rmtree(destination)
+    try:
+        subprocess.run(
+            ["git", "clone", "--depth", "1", TON_LABELS_REPO, str(destination)],
+            check=True,
+            cwd=str(destination.parent),
+            timeout=CLONE_TIMEOUT,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"git clone of {TON_LABELS_REPO} timed out after {CLONE_TIMEOUT}s"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip().splitlines()
+        tail = detail[-1] if detail else "unknown error"
+        raise RuntimeError(f"git clone of {TON_LABELS_REPO} failed: {tail}") from exc
 
 
 def get_types_from_tonapi(address: str, session=None) -> list[str]:
@@ -111,15 +130,22 @@ def get_asset_from_json_file(
 ) -> dict[str, list[AssetData]]:
     """Read and classify all addresses in one ton-labels JSON file."""
     file = Path(file)
-    with file.open("r", encoding="utf-8") as source:
-        data = json.load(source)
+    try:
+        with file.open("r", encoding="utf-8") as source:
+            data = json.load(source)
+    except (OSError, ValueError) as exc:
+        # ملف واحد تالف في المستودع المسحوب لا يجب أن يُسقط السحب كله.
+        logging.warning("%s: تخطّي ملف غير مقروء — %s", file, exc)
+        return {"blacklist": [], "whitelist": []}
 
     if not isinstance(data, dict):
-        raise ValueError(f"{file}: top-level JSON value must be an object")
+        logging.warning("%s: تخطّي — القيمة العليا ليست كائناً", file)
+        return {"blacklist": [], "whitelist": []}
     metadata = data.get("metadata")
     addresses = data.get("addresses")
     if not isinstance(metadata, dict) or not isinstance(addresses, list):
-        raise ValueError(f"{file}: expected metadata object and addresses list")
+        logging.warning("%s: تخطّي — metadata/addresses بصيغة غير متوقعة", file)
+        return {"blacklist": [], "whitelist": []}
 
     label = _text(metadata.get("label"))
     category = _text(metadata.get("category"))
@@ -169,7 +195,15 @@ def get_assets_from_dir(
     """Collect assets from the JSON files directly inside a label category."""
     curr_dir = Path(curr_dir)
     assets = {"blacklist": [], "whitelist": []}
-    for file in sorted(curr_dir.iterdir(), key=lambda item: item.name.lower()):
+    if not curr_dir.is_dir():
+        logging.warning("%s: ليس مجلداً — تخطّيه", curr_dir)
+        return assets
+    try:
+        entries = sorted(curr_dir.iterdir(), key=lambda item: item.name.lower())
+    except OSError as exc:
+        logging.warning("%s: تعذّرت قراءته — %s", curr_dir, exc)
+        return assets
+    for file in entries:
         if not file.is_file() or file.suffix.lower() != ".json":
             continue
         file_assets = get_asset_from_json_file(
@@ -191,8 +225,26 @@ def get_assets_from_dirs(
     """Collect category files deterministically and avoid duplicate rows."""
     assets_dir = Path(assets_dir)
     all_assets = {"blacklist": [], "whitelist": []}
+    if not assets_dir.is_dir():
+        logging.error("%s: مجلد assets غير موجود في المستودع المسحوب — لا شيء للمراجعة", assets_dir)
+        return all_assets
     type_cache: dict[str, list[str]] = {}
-    for curr_dir in sorted(assets_dir.iterdir(), key=lambda item: item.name.lower()):
+    try:
+        entries = sorted(assets_dir.iterdir(), key=lambda item: item.name.lower())
+    except OSError as exc:
+        logging.error("%s: تعذّرت قراءته — %s", assets_dir, exc)
+        return all_assets
+    # ملفات مباشرة في assets/ (لو غيّر المستودع هيكله) — لا تتجاهلها بصمت.
+    if any(entry.is_file() and entry.suffix.lower() == ".json" for entry in entries):
+        direct_assets = get_assets_from_dir(
+            assets_dir,
+            skip_addr_set,
+            session=session,
+            type_cache=type_cache,
+        )
+        all_assets["blacklist"].extend(direct_assets["blacklist"])
+        all_assets["whitelist"].extend(direct_assets["whitelist"])
+    for curr_dir in entries:
         if not curr_dir.is_dir():
             continue
         assets_from_dir = get_assets_from_dir(
@@ -229,11 +281,20 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="ton-labels-") as temporary_dir:
         repository = Path(temporary_dir) / "ton-labels"
-        clone_ton_labels_repo(repository)
+        try:
+            clone_ton_labels_repo(repository)
+        except RuntimeError as exc:
+            logging.error("فشل سحب ton-labels: %s", exc)
+            sys.exit(1)
+
+        assets_dir = repository / "assets"
+        if not assets_dir.is_dir():
+            logging.error("%s: لا يحوي مجلد assets — توقّف", repository)
+            sys.exit(1)
 
         with _build_http_session() as session:
             assets = get_assets_from_dirs(
-                repository / "assets",
+                assets_dir,
                 skip_addresses,
                 session=session,
             )
