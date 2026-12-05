@@ -478,6 +478,12 @@ canvas.sp-chart{width:100%;height:300px;display:block;background:#0b0e10;border:
 .mp-dom .row.btc .bar i{background:linear-gradient(90deg,#f7931a,#ffd08a)}
 .mp-dom .row.alt .bar i{background:linear-gradient(90deg,#4da3ff,#9fd0ff)}
 .mp-dom .row.st .bar i{background:linear-gradient(90deg,#16c784,#8cf0c4)}
+.mp-fg-hist{display:grid;grid-template-columns:repeat(auto-fill,minmax(22px,1fr));gap:4px;align-items:end;height:92px;margin-top:10px}
+.mp-fg-hist .c{border-radius:5px 5px 0 0;position:relative;min-height:6px;cursor:default}
+.mp-fg-hist .c:hover{outline:1px solid var(--gold)}
+.mp-fg-hist .c i{position:absolute;top:-16px;inset-inline:0;text-align:center;font-size:9px;color:var(--muted);font-style:normal;opacity:0}
+.mp-fg-hist .c:hover i{opacity:1}
+.mp-fg-hist-lbl{display:flex;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-top:4px}
 @media(max-width:760px){
   .mp-fg-gauge{width:78px;height:46px}
   .mp-fg-txt .n{font-size:25px}
@@ -8649,28 +8655,49 @@ function mpCh(v){
 
 /* ============ 1) مؤشر الخوف والطمع ============ */
 async function mpFetchCMCfg(){
+  /* ثلاث محاولات: قائمة كوين ماركت كاب العامة، ثم endpoint المؤشر المفرد بأشكاله المختلفة */
   const urls = [
+    'https://api.coinmarketcap.com/data-api/v3/fear-and-greed/historical?start=1&limit=30',
     'https://api.coinmarketcap.com/data-api/v3/fear-and-greed/latest',
-    'https://api.coinmarketcap.com/data-api/v3/fear-and-greed/historical?start=1&limit=30'
+    'https://api.coinmarketcap.com/data-api/v2/fear-and-greed/latest'
   ];
+  let lastErr = '';
   for(const u of urls){
-    const d = await mpJSON(u, 12000);
+    let d;
+    try { d = await mpJSON(u, 10000); }
+    catch(e){ lastErr = String(e.message || e); continue; }
     const obj = (d && d.data) || d;
-    let v = mpDeepPick(obj, [/^score$/i, /^value$/i, /^fgvalue$/i, /^index$/i]);
-    if(v == null) continue;
-    v = +v;
-    if(!(v >= 0 && v <= 100)) continue;
-    let label = null;
-    try {
-      const s = mpDeepPick(obj, [/classification/i, /^label$/i, /^status$/i]);
-      if(s != null) label = String(s);
-    } catch(e){}
-    const list = Array.isArray(obj) ? obj : (Array.isArray(obj?.data) ? obj.data : (Array.isArray(obj?.historicalValues) ? obj.historicalValues : null));
+    if(!obj) { lastErr = 'استجابة فارغة'; continue; }
+
+    /* نجمع أي سلسلة قيم تاريخية موجودة داخل الاستجابة */
     let values = [];
-    if(list) values = list.map(x => +(x.value ?? x.score ?? x.fgValue)).filter(n => isFinite(n));
-    return { v, label, values };
+    const lists = [];
+    const probeList = [obj, obj.data, obj.historicalValues, obj.data && obj.data.historicalValues, obj.values, obj.data && obj.data.values];
+    for(const L of probeList){
+      if(Array.isArray(L) && L.length) lists.push(L);
+    }
+    for(const L of lists){
+      const arr = L.map(x => {
+        if(typeof x === 'number') return x;
+        if(!x || typeof x !== 'object') return NaN;
+        const cand = [x.value, x.score, x.fgValue, x.index, x.fear_and_greed_index, x.fearAndGreedIndex];
+        for(const v of cand) if(v != null && isFinite(+v)) return +v;
+        return NaN;
+      }).filter(n => isFinite(n) && n >= 0 && n <= 100);
+      if(arr.length > values.length) values = arr;
+    }
+    if(!values.length){
+      const single = mpDeepPick(obj, [/^value$/i, /^score$/i, /^fgvalue$/i, /^index$/i]);
+      if(single != null && isFinite(single) && single >= 0 && single <= 100) values = [+single];
+    }
+    if(!values.length){ lastErr = 'لا قيم صالحة'; continue; }
+    let label = null;
+    const clsPick = mpDeepPick(obj, [/classification/i, /^description$/i, /^status$/i]);
+    if(clsPick != null && typeof clsPick === 'string') label = clsPick;
+    else if(typeof obj.classification === 'string') label = obj.classification;
+    return { v: values[0], label, values };
   }
-  throw new Error('واجهة الخوف والطمع في كوين ماركت كاب غير متاحة');
+  throw new Error(lastErr || 'واجهة الخوف والطمع في كوين ماركت كاب غير متاحة');
 }
 async function mpFetchAltFG(){
   const d = await mpJSON('https://api.alternative.me/fng/?limit=31&format=json', 15000);
@@ -8800,6 +8827,26 @@ async function mpLoadGlobal(force){
   }
 
   /* الدمج: CoinGecko أولًا (هيمنة كاملة)، ثم CMC للحقول الناقصة */
+  if(!cg && !cmc && MP.coins && MP.coins.length){
+    /* بديل ثالث حقيقي: نحسب الإجماليات والهيمنة من قائمة أعلى 250 عملة (CoinGecko/CMC) */
+    const list = MP.coins;
+    const total = list.reduce((a, c) => a + (c.mcap || 0), 0);
+    const vol = list.reduce((a, c) => a + (c.vol || 0), 0);
+    const get = sym => (list.find(c => c.sym === sym) || {}).mcap || 0;
+    const pctOf = m => total > 0 ? (m / total) * 100 : null;
+    const st = list.filter(c => MP_STABLES.has(c.sym)).reduce((a, c) => a + (c.mcap || 0), 0);
+    const btcD = pctOf(get('BTC')), ethD = pctOf(get('ETH')), stableD = pctOf(st);
+    if(total > 0){
+      MP.glob = {
+        mcap: total, vol: vol || null, btcD, ethD, stableD,
+        altD: (btcD != null && ethD != null) ? Math.max(0, 100 - btcD - ethD - (stableD || 0)) : null,
+        stableMcap: st || null, mcapCh24: null, active: list.length,
+        src: (MP._coinsSrc || 'CoinGecko') + ' (أعلى 250 عملة) — تقدير'
+      };
+      o.st = 'ok'; o.err = 'تعذّر /global — حُسبت الإجماليات من أعلى 250 عملة';
+      return MP.glob;
+    }
+  }
   if(!cg && !cmc){ MP.glob = null; return null; }
   const base = cg || { mcap: null, vol: null, btcD: null, ethD: null, stableD: null, stableMcap: null, mcapCh24: null, active: null, src: 'CoinMarketCap' };
   const out = Object.assign({}, base);
@@ -8931,11 +8978,12 @@ async function mpLoad(force){
   MP.msg = '';
   if(force || !MP.at) mpSetStatus('جارٍ التحديث…');
   try {
-    const [fg, glob, coins] = await Promise.all([
+    /* العملات أولًا حتى يمكن احتساب الإجماليات منها إن تعذّر /global */
+    const [fg, coins] = await Promise.all([
       mpLoadFG(force).catch(() => null),
-      mpLoadGlobal(force).catch(() => null),
       mpLoadCoins(force).catch(() => [])
     ]);
+    const glob = await mpLoadGlobal(force).catch(() => null);
     MP.fg = fg || MP.fg;
     MP.glob = glob || MP.glob;
     MP.flow = mpComputeFlow(MP.coins);
@@ -8995,6 +9043,8 @@ function mpRenderStrip(){
       <div class="cell"><div class="k">هيمنة العملات البديلة</div><div class="v">${g && g.altD != null ? g.altD.toFixed(2) + '%' : '—'}</div></div>
       <div class="cell"><div class="k">القيمة السوقية الكلية</div><div class="v">${g ? mpUsd(g.mcap) : '—'} ${g && g.mcapCh24 != null ? `<small class="${cls(g.mcapCh24)}">${pct(g.mcapCh24)}</small>` : ''}</div></div>
       <div class="cell"><div class="k">تدفّق السيولة 24س (تقديري)</div><div class="v ${f ? cls(f.net) : ''}">${f ? (f.net >= 0 ? 'دخول ' : 'خروج ') + mpUsd(Math.abs(f.net)) : '—'}</div></div>
+      ${f ? `<div class="cell"><div class="k">نسبة الداخل / الخارج</div><div class="v"><span class="up">${f.ratio.toFixed(0)}%</span> <span class="dim">/</span> <span class="down">${(100 - f.ratio).toFixed(0)}%</span></div></div>` : ''}
+      ${g && g.vol && g.mcap ? `<div class="cell"><div class="k">نسبة الدوران</div><div class="v">${((g.vol / g.mcap) * 100).toFixed(2)}%</div></div>` : ''}
       <div class="grow"></div>
       <button type="button" class="go" id="mpGoPulse">التفاصيل الكاملة ←</button>
     </div>`;
@@ -9049,6 +9099,24 @@ function mpVsBtcHTML(){
   </div>`;
 }
 
+/* ============ 6.6) الرسم التاريخي لمؤشر الخوف والطمع ============ */
+function mpFgHistoryHTML(fg){
+  const arr = (fg && fg.series) ? fg.series : null;
+  if(!arr || arr.length < 5) return '';
+  const mn = Math.min(...arr), mx = Math.max(...arr);
+  const bars = arr.map((v, i) => {
+    const z = mpZone(v);
+    const h = Math.max(6, ((v - mn + 4) / (mx - mn + 8)) * 100);
+    const lbl = arr.length > 1 ? (i === arr.length - 1 ? 'اليوم' : i === 0 ? `قبل ${arr.length - 1} يوم` : `${arr.length - 1 - i} يوم`) : '';
+    return `<div class="c" style="height:${h.toFixed(1)}%;background:${z.col};opacity:${(0.55 + (i / arr.length) * 0.45).toFixed(2)}" title="${lbl} · ${v} (${z.ar})"><i>${v}</i></div>`;
+  }).join('');
+  return `<div style="margin-top:14px">
+    <div class="lbl" style="margin-bottom:4px">تاريخ المؤشر — آخر ${arr.length} يومًا (القراءة الأحدث على اليسار) · المدى ${mn}–${mx}</div>
+    <div class="mp-fg-hist">${bars}</div>
+    <div class="mp-fg-hist-lbl"><span>الأحدث</span><span>الأقدم</span></div>
+  </div>`;
+}
+
 /* ============ 7) العرض: تبويب نبض السوق الكامل ============ */
 function mpRenderPane(){
   const body = $('#mpBody');
@@ -9085,12 +9153,13 @@ function mpRenderPane(){
         </div>
       </div>
       ${spectrum}
+      ${mpFgHistoryHTML(fg)}
       <div class="note" style="margin-top:12px">اقرأ المؤشر كسياق لا كإشارة دخول: الخوف الشديد يتكرّر مع القيعان لكنه قد يستمر أسابيع، والطمع الشديد قد يستمر في قمم قوية.</div>
     </div>` : `<div class="panel"><h2>😱 مؤشر الخوف والطمع</h2><div class="errbox">${MP.src.fg.err || 'غير متاح الآن'}</div></div>`;
 
   const gPanel = g ? `
     <div class="panel">
-      <h2>🌍 القيمة السوقية الكلية والسيولة داخل السوق</h2>
+      <h2>🌍 القيمة السوقية الكلية والسيولة داخل السوق ${/تقدير/.test(g.src || '') ? '<span class="pill" style="vertical-align:middle">تقدير من أعلى 250 عملة</span>' : ''}</h2>
       <p class="sub">القيَم الإجمالية لكل سوق العملات من <b>${g.src}</b>، ونسبة الدوران (حجم/قيمة سوقية) التي تعبّر عن نشاط السيولة داخل السوق.</p>
       <div class="mp-cards">
         <div class="mp-card"><div class="t">💵 القيمة السوقية الكلية</div><div class="v">${mpUsd(g.mcap)}</div><div class="d">تغيّر 24س: ${g.mcapCh24 != null ? `<span class="${cls(g.mcapCh24)}">${pct(g.mcapCh24)}</span>` : '—'}</div></div>
